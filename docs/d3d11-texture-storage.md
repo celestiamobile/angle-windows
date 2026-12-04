@@ -16,8 +16,8 @@
 
 This is a downstream candidate, not an upstream fix or a measured Celestia
 speedup. Clean patch application and formatting have been checked locally.
-Windows compilation, D3D11 execution, and performance measurements remain
-required; the development host is macOS.
+A native Windows ARM64 debug build and 19 focused D3D11 test cases passed
+on VMware SVGA 3D and WARP. Performance measurements remain outstanding.
 
 ## Why it is needed
 
@@ -57,6 +57,12 @@ levels for format/block-size constraints. Together with the same texture
 type and renderer used for replacement creation, these checks constrain
 the fast path to equivalent storage layouts. This matters because D3D11
 `CopyResource` returns no success/failure status.
+
+`TextureStorage11::hasSameLayout` compares the native format, top-level
+offset, mip count, and physical dimensions inside the backend. Do not call
+`TextureStorage11::getTopLevel` here: that accessor deliberately reaches
+`UNREACHABLE`, because native top-level offsets are backend-private.
+Other storage backends conservatively retain the original backup path.
 
 For differing layouts, the original `setCompleteTexStorage` backup path is
 unchanged. Base-level-change preservation is also untouched. This patch
@@ -105,19 +111,37 @@ both ANGLE patches already applied, build a **desktop** D3D11 debug test
 configuration rather than reusing the library-only WinAppSDK output:
 
 ```bat
-gn gen out/d3d11-storage-tests --args="is_debug=true is_component_build=false angle_build_all=false angle_build_tests=true angle_enable_d3d11=true angle_enable_gl=false angle_enable_vulkan=false angle_enable_wgpu=false angle_enable_null=false angle_enable_perfetto=false use_siso=false"
+gn gen out/d3d11-storage-tests --root-target=//src/tests:angle_end2end_tests --args="target_cpu=\"arm64\" is_debug=true is_component_build=false angle_build_all=false angle_build_tests=true build_angle_deqp_tests=false angle_enable_d3d11=true angle_enable_gl=false angle_enable_vulkan=false angle_enable_wgpu=false angle_enable_null=false angle_enable_perfetto=false enable_rust=false use_siso=false"
 autoninja -C out/d3d11-storage-tests angle_end2end_tests
-out\d3d11-storage-tests\angle_end2end_tests.exe --gtest_filter="*SetBaseLevelPreservesFastPathSubImageData*D3D11*:*D3D11RecoverFromStorageBug*D3D11*:*RenderTargetPromotionPreservesPendingMipUpload*D3D11*:*StorageReleaseDoesNotOverwriteDirtyStagingImage*D3D11*"
+out\d3d11-storage-tests\angle_end2end_tests.exe --gtest_filter="*SetBaseLevelPreservesFastPathSubImageData*D3D11*:*D3D11RecoverFromStorageBug*D3D11*:*RenderTargetPromotionPreservesPendingMipUpload*D3D11*:*StorageReleaseDoesNotOverwriteDirtyStagingImage*D3D11*:*SetBaseLevelDoesNotOverwriteDirtyStagingImage*D3D11*:*DepthStencilPartialSubImageThenBaseLevelChange*D3D11*"
 ```
+
+Use `target_cpu=\"x64\"` for an x64 build. Retain the pinned Catapult
+dependency when syncing tests; the library-only `build.cmd` removes it.
+Run dependency hooks, including the resource-compiler download, and make
+the target architecture's Visual C++ debug/runtime DLLs available beside
+the executable. The downstream build patch disables automatic runtime-DLL
+copying. The root-target override above is necessary because
+`angle_build_all=false` otherwise excludes the test graph.
 
 Confirm the selected tests actually run, rather than producing zero
 matches or only skips. The existing base-level-preservation and recovery
 tests protect the earlier correctness fix; the pending-mip regression covers
-promotion without a base-level change. None asserts that this optimization
-removes redundant copies. These Windows commands have
-**not** been run on the macOS development host; local source-check
-attempts stopped at unavailable Windows platform types and do not count
-as a successful build.
+promotion without a base-level change. It sets `GL_TEXTURE_MAX_LEVEL` to
+one so attaching the new non-base mip is framebuffer-complete. None asserts
+that this optimization removes redundant copies.
+
+The ARM64 debug configuration above passed all 19 selected cases, with no
+skips, on VMware SVGA 3D and WARP. Removing only the dirty-image guard made
+all three pending-mip regression variants fail with black pixels instead
+of green; restoring the guard restored all 19 passes.
+
+Run these tests in an interactive Windows logon session. An SSH service
+session cannot create the required DXGI swap chains (`0x887A0022`), even
+with WARP. The verification used a temporary interactive scheduled task,
+removed after execution. The VM lacked the D3D11 debug layer, so ANGLE's
+debug build used the release D3D runtime; debug-layer validation is still
+outstanding.
 
 Before shipping, also build the normal x64/arm64 packaging targets and
 check D3D11 debug-layer output. Use PIX or equivalent copy/resource tracing

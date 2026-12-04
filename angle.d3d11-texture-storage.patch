@@ -1,8 +1,8 @@
 diff --git a/src/libANGLE/renderer/d3d/TextureD3D.cpp b/src/libANGLE/renderer/d3d/TextureD3D.cpp
-index 8bfdc40de5..80bc074586 100644
+index 8bfdc40de5..702958ab30 100644
 --- a/src/libANGLE/renderer/d3d/TextureD3D.cpp
 +++ b/src/libANGLE/renderer/d3d/TextureD3D.cpp
-@@ -915,6 +915,31 @@ angle::Result TextureD3D::ensureBindFlags(const gl::Context *context, BindFlags
+@@ -915,6 +915,26 @@ angle::Result TextureD3D::ensureBindFlags(const gl::Context *context, BindFlags
              ANGLE_TRY(createCompleteStorage(context, newBindFlags, &newStorage));
  
              ANGLE_TRY(mTexStorage->copyToStorage(context, newStorage.get()));
@@ -21,12 +21,7 @@ index 8bfdc40de5..80bc074586 100644
 +
 +            // Empty-mask releases discard staging images. Preserve pending uploads through
 +            // the normal path; only skip backups for clean images with identical GPU layouts.
-+            if (!hasDirtyImage && mTexStorage->getFormat() == newStorage->getFormat() &&
-+                mTexStorage->getTopLevel() == newStorage->getTopLevel() &&
-+                mTexStorage->getLevelCount() == newStorage->getLevelCount() &&
-+                mTexStorage->getLevelWidth(0) == newStorage->getLevelWidth(0) &&
-+                mTexStorage->getLevelHeight(0) == newStorage->getLevelHeight(0) &&
-+                mTexStorage->getLevelDepth(0) == newStorage->getLevelDepth(0))
++            if (!hasDirtyImage && mTexStorage->hasSameLayout(*newStorage.get()))
 +            {
 +                ANGLE_TRY(releaseTexStorage(context, gl::TexLevelMask()));
 +            }
@@ -34,11 +29,58 @@ index 8bfdc40de5..80bc074586 100644
              ANGLE_TRY(setCompleteTexStorage(context, newStorage.get()));
              newStorage.release();
              // If this texture is used in compute shader, we should invalidate this texture so that
+diff --git a/src/libANGLE/renderer/d3d/TextureStorage.h b/src/libANGLE/renderer/d3d/TextureStorage.h
+index 19d3deeadb..cbabd9c6ae 100644
+--- a/src/libANGLE/renderer/d3d/TextureStorage.h
++++ b/src/libANGLE/renderer/d3d/TextureStorage.h
+@@ -56,6 +56,9 @@ class TextureStorage : public angle::Subject
+     virtual int getLevelDepth(int mipLevel) const     = 0;
+     virtual GLenum getFormat() const                  = 0;
+ 
++    // Replacement storage must come from the same renderer and texture type.
++    virtual bool hasSameLayout(const TextureStorage &other) const { return false; }
++
+     virtual bool isMultiplanar(const gl::Context *context) = 0;
+ 
+     // Returns an error if glTexSubImage*() can't update the storage. Checked before anything is
+diff --git a/src/libANGLE/renderer/d3d/d3d11/TextureStorage11.cpp b/src/libANGLE/renderer/d3d/d3d11/TextureStorage11.cpp
+index ef89bcfb2a..ac9936fbea 100644
+--- a/src/libANGLE/renderer/d3d/d3d11/TextureStorage11.cpp
++++ b/src/libANGLE/renderer/d3d/d3d11/TextureStorage11.cpp
+@@ -160,6 +160,16 @@ int TextureStorage11::getTopLevel() const
+     return mTopLevel;
+ }
+ 
++bool TextureStorage11::hasSameLayout(const TextureStorage &other) const
++{
++    const auto &other11 = static_cast<const TextureStorage11 &>(other);
++    return mFormatInfo.internalFormat == other11.mFormatInfo.internalFormat &&
++           mFormatInfo.texFormat == other11.mFormatInfo.texFormat &&
++           mTopLevel == other11.mTopLevel && mMipLevels == other11.mMipLevels &&
++           mTextureWidth == other11.mTextureWidth && mTextureHeight == other11.mTextureHeight &&
++           mTextureDepth == other11.mTextureDepth;
++}
++
+ bool TextureStorage11::isRenderTarget() const
+ {
+     return (mBindFlags & (D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL)) != 0;
+diff --git a/src/libANGLE/renderer/d3d/d3d11/TextureStorage11.h b/src/libANGLE/renderer/d3d/d3d11/TextureStorage11.h
+index 0622d922ec..194b3413e1 100644
+--- a/src/libANGLE/renderer/d3d/d3d11/TextureStorage11.h
++++ b/src/libANGLE/renderer/d3d/d3d11/TextureStorage11.h
+@@ -88,6 +88,7 @@ class TextureStorage11 : public TextureStorage
+     int getLevelHeight(int mipLevel) const override;
+     int getLevelDepth(int mipLevel) const override;
+     GLenum getFormat() const override { return mFormatInfo.internalFormat; }
++    bool hasSameLayout(const TextureStorage &other) const override;
+     bool isUnorderedAccess() const override { return mBindFlags & D3D11_BIND_UNORDERED_ACCESS; }
+     bool isMultiplanar(const gl::Context *context) override;
+     bool requiresTypelessTextureFormat() const;
 diff --git a/src/tests/gl_tests/TextureTest.cpp b/src/tests/gl_tests/TextureTest.cpp
-index fdc2853bd5..68b1371a20 100644
+index fdc2853bd5..bd512ea8fe 100644
 --- a/src/tests/gl_tests/TextureTest.cpp
 +++ b/src/tests/gl_tests/TextureTest.cpp
-@@ -28361,6 +28361,52 @@ TEST_P(Texture2DTestES3RobustInit, StorageReleaseDoesNotOverwriteDirtyStagingIma
+@@ -28361,6 +28361,53 @@ TEST_P(Texture2DTestES3RobustInit, StorageReleaseDoesNotOverwriteDirtyStagingIma
      EXPECT_PIXEL_RECT_EQ(0, 0, kLevel1Size, kLevel1Size, GLColor::green);
  }
  
@@ -56,6 +98,7 @@ index fdc2853bd5..68b1371a20 100644
 +    glBindTexture(GL_TEXTURE_2D, tex);
 +    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
 +    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 1);
 +    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
 +
 +    std::vector<uint8_t> redRGB(kLevel0Size * kLevel0Size * 3, 0);
