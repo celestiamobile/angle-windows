@@ -1,15 +1,27 @@
 diff --git a/src/libANGLE/renderer/d3d/TextureD3D.cpp b/src/libANGLE/renderer/d3d/TextureD3D.cpp
-index 8423888..6420194 100644
+index 8bfdc40de5..80bc074586 100644
 --- a/src/libANGLE/renderer/d3d/TextureD3D.cpp
 +++ b/src/libANGLE/renderer/d3d/TextureD3D.cpp
-@@ -897,6 +897,19 @@ angle::Result TextureD3D::ensureBindFlags(const gl::Context *context, BindFlags
+@@ -915,6 +915,31 @@ angle::Result TextureD3D::ensureBindFlags(const gl::Context *context, BindFlags
              ANGLE_TRY(createCompleteStorage(context, newBindFlags, &newStorage));
  
              ANGLE_TRY(mTexStorage->copyToStorage(context, newStorage.get()));
 +
-+            // A complete storage copy makes explicit staging backups redundant. Keep the
-+            // preservation path when the layouts differ; CopyResource does not report failure.
-+            if (mTexStorage->getFormat() == newStorage->getFormat() &&
++            bool hasDirtyImage              = false;
++            gl::ImageIndexIterator iterator = imageIterator();
++            while (iterator.hasNext())
++            {
++                ImageD3D *image = getImage(iterator.next());
++                if (image && image->isDirty())
++                {
++                    hasDirtyImage = true;
++                    break;
++                }
++            }
++
++            // Empty-mask releases discard staging images. Preserve pending uploads through
++            // the normal path; only skip backups for clean images with identical GPU layouts.
++            if (!hasDirtyImage && mTexStorage->getFormat() == newStorage->getFormat() &&
 +                mTexStorage->getTopLevel() == newStorage->getTopLevel() &&
 +                mTexStorage->getLevelCount() == newStorage->getLevelCount() &&
 +                mTexStorage->getLevelWidth(0) == newStorage->getLevelWidth(0) &&
@@ -22,3 +34,60 @@ index 8423888..6420194 100644
              ANGLE_TRY(setCompleteTexStorage(context, newStorage.get()));
              newStorage.release();
              // If this texture is used in compute shader, we should invalidate this texture so that
+diff --git a/src/tests/gl_tests/TextureTest.cpp b/src/tests/gl_tests/TextureTest.cpp
+index fdc2853bd5..68b1371a20 100644
+--- a/src/tests/gl_tests/TextureTest.cpp
++++ b/src/tests/gl_tests/TextureTest.cpp
+@@ -28361,6 +28361,52 @@ TEST_P(Texture2DTestES3RobustInit, StorageReleaseDoesNotOverwriteDirtyStagingIma
+     EXPECT_PIXEL_RECT_EQ(0, 0, kLevel1Size, kLevel1Size, GLColor::green);
+ }
+ 
++// Render-target promotion must preserve pending uploads even without changing the base level.
++TEST_P(Texture2DTestES3RobustInit, RenderTargetPromotionPreservesPendingMipUpload)
++{
++    ANGLE_SKIP_TEST_IF(!IsD3D11());
++
++    constexpr GLsizei kLevel0Size = 8;
++    constexpr GLsizei kLevel1Size = 4;
++
++    setUpProgram();
++
++    GLTexture tex;
++    glBindTexture(GL_TEXTURE_2D, tex);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
++
++    std::vector<uint8_t> redRGB(kLevel0Size * kLevel0Size * 3, 0);
++    for (size_t i = 0; i < redRGB.size(); i += 3)
++    {
++        redRGB[i] = 255;
++    }
++    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, kLevel0Size, kLevel0Size, 0, GL_RGB, GL_UNSIGNED_BYTE,
++                 redRGB.data());
++
++    glUseProgram(mProgram);
++    glUniform1i(mTexture2DUniformLocation, 0);
++    drawQuad(mProgram, "position", 0.5f);
++    ASSERT_GL_NO_ERROR();
++
++    // RGB8 is emulated in D3D11; defining a new mip leaves its upload in CPU staging.
++    std::vector<uint8_t> greenRGB(kLevel1Size * kLevel1Size * 3, 0);
++    for (size_t i = 1; i < greenRGB.size(); i += 3)
++    {
++        greenRGB[i] = 255;
++    }
++    glTexImage2D(GL_TEXTURE_2D, 1, GL_RGB8, kLevel1Size, kLevel1Size, 0, GL_RGB, GL_UNSIGNED_BYTE,
++                 greenRGB.data());
++    ASSERT_GL_NO_ERROR();
++
++    GLFramebuffer fbo;
++    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
++    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 1);
++    ASSERT_GL_FRAMEBUFFER_COMPLETE(GL_FRAMEBUFFER);
++    EXPECT_PIXEL_RECT_EQ(0, 0, kLevel1Size, kLevel1Size, GLColor::green);
++}
++
+ // Test that a base-level change which releases texture storage does not overwrite a newer staging
+ // upload with older contents rendered through a framebuffer.
+ TEST_P(Texture2DTestES3RobustInit, SetBaseLevelDoesNotOverwriteDirtyStagingImage)

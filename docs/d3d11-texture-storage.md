@@ -5,6 +5,8 @@
 - Patch: [`angle.d3d11-texture-storage.patch`](../angle.d3d11-texture-storage.patch).
 - Prepared against `chromium/8127`,
   `1f6526a566c27c7c33aa73a78517450a4a2a1714`.
+- Updated for `chromium/8195`,
+  `13e18177627e919babdb6e25d1e11b3ccb105636`.
 - Upstream report: [Chromium issue 576072317](https://issues.chromium.org/issues/576072317),
   "D3D11: ensureBindFlags redundantly copies old storage back to images since
   17c57c6066ac".
@@ -48,6 +50,7 @@ storage with an empty explicit-backup mask **only when all of these match**:
 - Internal format.
 - Top-level offset and exposed mip count.
 - Level-zero width, height, and depth.
+- No dirty image in any iterated mip, face, or layer, including incomplete images.
 
 The top-level check also protects native mip layouts that include extra
 levels for format/block-size constraints. Together with the same texture
@@ -59,11 +62,17 @@ For differing layouts, the original `setCompleteTexStorage` backup path is
 unchanged. Base-level-change preservation is also untouched. This patch
 does not repair incompatible-resource copies elsewhere in ANGLE.
 
-The empty mask skips only explicit whole-storage backups. Storage
-destruction still runs `onDestroy`, including recovery of any associated
-`Image11` objects. Pending dirty images are retained, and
-`setCompleteTexStorage` still requests image synchronization. Consequently,
-some staging copies remain necessary and are intentionally not removed.
+Since upstream change `9079cf94d46d5264b0116ec1df363d9039736ec0`,
+an empty mask also discards staging images and their storage associations.
+The clean-image guard is therefore required: if any image has pending CPU
+data, promotion uses the normal preservation path instead. The aggregate
+`mDirtyImages` flag is not sufficient because storage updates can skip
+incomplete images while clearing that flag.
+
+Storage destruction still runs `onDestroy`. `setCompleteTexStorage` requests
+image synchronization but does not mark individually clean images dirty,
+so the copied GPU contents remain authoritative on the optimized path.
+Upstream robust-initialization and invalidation handling is unchanged.
 Existing observer notifications, bind-flag preservation, error propagation,
 and UAV/SRV invalidation remain in place.
 
@@ -87,9 +96,9 @@ checking both against an unmodified tree alone does not verify sequencing.
 
 ## Windows validation
 
-The patch intentionally contains only the runtime fix in `TextureD3D.cpp`:
-one hunk with 13 added lines, including comments and spacing. It adds no
-test files or GN changes, minimizing conflicts when updating ANGLE.
+The patch contains the runtime fix in `TextureD3D.cpp` and the focused
+`RenderTargetPromotionPreservesPendingMipUpload` regression in the existing
+`TextureTest.cpp`. No GN changes are needed.
 
 In a disposable, dependency-synced Windows ANGLE developer checkout with
 both ANGLE patches already applied, build a **desktop** D3D11 debug test
@@ -98,13 +107,14 @@ configuration rather than reusing the library-only WinAppSDK output:
 ```bat
 gn gen out/d3d11-storage-tests --args="is_debug=true is_component_build=false angle_build_all=false angle_build_tests=true angle_enable_d3d11=true angle_enable_gl=false angle_enable_vulkan=false angle_enable_wgpu=false angle_enable_null=false angle_enable_perfetto=false use_siso=false"
 autoninja -C out/d3d11-storage-tests angle_end2end_tests
-out\d3d11-storage-tests\angle_end2end_tests.exe --gtest_filter="*SetBaseLevelPreservesFastPathSubImageData*D3D11*:*D3D11RecoverFromStorageBug*D3D11*"
+out\d3d11-storage-tests\angle_end2end_tests.exe --gtest_filter="*SetBaseLevelPreservesFastPathSubImageData*D3D11*:*D3D11RecoverFromStorageBug*D3D11*:*RenderTargetPromotionPreservesPendingMipUpload*D3D11*:*StorageReleaseDoesNotOverwriteDirtyStagingImage*D3D11*"
 ```
 
 Confirm the selected tests actually run, rather than producing zero
 matches or only skips. The existing base-level-preservation and recovery
-tests protect the earlier correctness fix, but do not assert that this
-optimization removes redundant copies. These Windows commands have
+tests protect the earlier correctness fix; the pending-mip regression covers
+promotion without a base-level change. None asserts that this optimization
+removes redundant copies. These Windows commands have
 **not** been run on the macOS development host; local source-check
 attempts stopped at unavailable Windows platform types and do not count
 as a successful build.
